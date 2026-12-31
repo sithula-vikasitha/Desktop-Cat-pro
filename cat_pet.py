@@ -16,12 +16,14 @@ Run:  pythonw cat_pet.py        (or double-click "1. Start Cat.bat")
 Needs only Python 3.8+ with Tkinter (included in the normal python.org installer).
 """
 import ctypes
+import gc
 import json
 import math
 import os
 import random
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import tkinter as tk
@@ -71,6 +73,12 @@ class RECT(ctypes.Structure):
 def enable_dpi_awareness():
     if not IS_WIN:
         return
+    try:
+        # Windows 10 1703+ / Windows 11: PER_MONITOR_AWARE_V2 (-4)
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
@@ -305,6 +313,112 @@ def clamp(v, lo, hi):
     return lo if v < lo else hi if v > hi else v
 
 
+# ----------------------------------------------------------------- memory & low-end helpers
+class MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def get_memory_status():
+    """Return (percent_used, available_mb, total_mb) or (0, 0, 0) on non-Windows."""
+    if not IS_WIN:
+        return 0, 0, 0
+    try:
+        ms = MEMORYSTATUSEX()
+        ms.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            return (
+                int(ms.dwMemoryLoad),
+                ms.ullAvailPhys / (1024 * 1024),
+                ms.ullTotalPhys / (1024 * 1024),
+            )
+    except Exception:
+        pass
+    return 0, 0, 0
+
+
+def trim_own_memory():
+    """Trim Desktop Pet's own Python heap and Windows working set."""
+    gc.collect()
+    if not IS_WIN:
+        return
+    try:
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        h = k.GetCurrentProcess()
+        k.SetProcessWorkingSetSize(h, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+    except Exception:
+        pass
+
+
+def set_low_priority(enabled):
+    """Lower process priority in Low-End PC mode so apps/games always stay smooth."""
+    if not IS_WIN:
+        return
+    try:
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        prio = 0x00004000 if enabled else 0x00000020  # BELOW_NORMAL : NORMAL
+        k.SetPriorityClass(k.GetCurrentProcess(), prio)
+    except Exception:
+        pass
+
+
+def clean_system_memory():
+    """MemReduct-style user-mode RAM cleaner (no admin/UAC prompt required).
+    Returns (freed_mb, after_percent)."""
+    if not IS_WIN:
+        gc.collect()
+        return 0.0, 0
+    _, avail_before, _ = get_memory_status()
+    gc.collect()
+    try:
+        psapi = ctypes.windll.psapi
+        k = ctypes.windll.kernel32
+        k.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        psapi.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+        k.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+
+        arr_size = 2048
+        pids = (ctypes.c_ulong * arr_size)()
+        bytes_needed = ctypes.c_ulong()
+        if psapi.EnumProcesses(ctypes.byref(pids), ctypes.sizeof(pids), ctypes.byref(bytes_needed)):
+            count = min(arr_size, bytes_needed.value // ctypes.sizeof(ctypes.c_ulong))
+            # PROCESS_QUERY_INFORMATION (0x0400) | PROCESS_SET_QUOTA (0x0100)
+            access = 0x0400 | 0x0100
+            for i in range(count):
+                pid = pids[i]
+                if pid <= 4:
+                    continue
+                h = k.OpenProcess(access, 0, pid)
+                if h:
+                    try:
+                        if not psapi.EmptyWorkingSet(h):
+                            k.SetProcessWorkingSetSize(h, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+                    except Exception:
+                        pass
+                    finally:
+                        k.CloseHandle(h)
+    except Exception:
+        pass
+    trim_own_memory()
+    pct_after, avail_after, _ = get_memory_status()
+    return max(0.0, avail_after - avail_before), pct_after
+
+
 # ----------------------------------------------------------------- tiny pixel icons
 HEART = [".XX.XX.", "XXXXXXX", "XXXXXXX", ".XXXXX.", "..XXX..", "...X..."]
 ZZZ = ["XXXXX", "...X.", "..X..", ".X...", "XXXXX"]
@@ -355,11 +469,24 @@ class Pet:
         self.v_perch = tk.BooleanVar(value=bool(st.get("perch", PERCH)) and IS_WIN)
         self.v_talk = tk.BooleanVar(value=bool(st.get("talk", True)))
         self.v_break = tk.BooleanVar(value=bool(st.get("break", True)))
+        self.v_low_end = tk.BooleanVar(value=bool(st.get("low_end", False)))
+        self.v_mem_clean_min = tk.IntVar(value=int(st.get("mem_clean_min", 0)))
         self.v_sleep = tk.BooleanVar(value=False)        # "sleep until woken" mode (not saved)
         self.v_sleep_here = tk.BooleanVar(value=False)
         self.v_startup = tk.BooleanVar(value=is_startup_enabled())
         self.sleep_lock = False
         self.sleep_on_taskbar = False
+        self._mem_cleaning = False
+        self._menu_busy = False
+        now_init = time.time()
+        self.next_mem_trim = now_init + 60
+        self.next_mem_clean = (
+            now_init + self.v_mem_clean_min.get() * 60
+            if self.v_mem_clean_min.get() > 0 else 0.0
+        )
+        if self.v_low_end.get():
+            set_low_priority(True)
+            trim_own_memory()
 
         self._build_window()
         self._load_images()
@@ -459,15 +586,24 @@ class Pet:
                 st = (st | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
                 u.SetWindowLongW(hwnd, GWL_EXSTYLE, st)
                 self.hwnd = hwnd
-                self._topmost()
+                # Windows 11: disable rounded corners & peek border artifacts
+                try:
+                    d = ctypes.windll.dwmapi
+                    d.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+                    d.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(1)), 4)   # DWMWCP_DONOTROUND
+                    d.DwmSetWindowAttribute(hwnd, 12, ctypes.byref(ctypes.c_int(1)), 4)   # DWMWA_EXCLUDED_FROM_PEEK
+                except Exception:
+                    pass
+                self._topmost(frame_changed=True)
             except Exception:
                 traceback.print_exc()
 
-    def _topmost(self):
+    def _topmost(self, frame_changed=False):
         """keep above everything (even the taskbar) without activating / stealing focus"""
         if IS_WIN and self.hwnd:
-            # HWND_TOPMOST=-1; NOMOVE|NOSIZE|NOACTIVATE|FRAMECHANGED = 0x2|0x1|0x10|0x20
-            ctypes.windll.user32.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0020)
+            # HWND_TOPMOST=-1; NOMOVE|NOSIZE|NOACTIVATE = 0x2|0x1|0x10 (+ FRAMECHANGED only on init)
+            flags = 0x0001 | 0x0002 | 0x0010 | (0x0020 if frame_changed else 0)
+            ctypes.windll.user32.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, flags)
 
     def _load_images(self):
         self.img = {}
@@ -701,7 +837,10 @@ class Pet:
                 return False
             buf = ctypes.create_unicode_buffer(128)
             u.GetClassNameW(h, buf, 128)
-            if buf.value in ("Progman", "WorkerW", "Shell_TrayWnd", "SysListView32"):
+            if buf.value in (
+                "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+                "SysListView32", "Windows.UI.Core.CoreWindow", "TopLevelWindowForOverflowXamlIsland",
+            ):
                 return False
             style = u.GetWindowLongW(h, -16)
             if style & 0x00C00000:       # has a caption -> normal window, even if maximised
@@ -728,24 +867,19 @@ class Pet:
         self.root.destroy()
 
     def _next_frame(self):
-        """schedule the next tick: right after the next screen refresh (vsync) or on a steady timer"""
-        if self.sleeping and not self.fx and not self.dragging:
-            self.root.after(33, self.tick)                # napping: low power
-            return
-        if self.dragging or self.menu_open:
-            self.root.after(10, self.tick)                # keep drag / menu ultra-responsive (no DwmFlush stall)
-            return
-        if self.vsync:
-            if vsync_wait():
-                self.root.after_idle(self.tick)
-                return
-            self.vsync = False                            # DWM not available -> timer mode
-        cur = time.perf_counter()
-        nt = self.next_t + self.frame_s
-        if nt < cur - 0.05:
-            nt = cur
-        self.next_t = nt
-        self.root.after(max(1, int((nt - cur) * 1000)), self.tick)
+        """Non-blocking steady timer loop (never blocks the GUI thread with DwmFlush)."""
+        low = self.v_low_end.get()
+        if self.dragging:
+            delay = 14 if not low else 22
+        elif self.menu_open:
+            delay = 20 if not low else 35
+        elif self.sleeping and not self.fx:
+            delay = 180 if low else 90
+        elif low:
+            delay = 80                                    # ~12 FPS for ultra-low CPU on low-end PCs
+        else:
+            delay = max(16, int(self.frame_s * 1000))     # smooth non-blocking timer (~60 FPS max)
+        self.root.after(delay, self.tick)
 
     def update_springs(self):
         dt = self.dt
@@ -784,12 +918,14 @@ class Pet:
         else:
             self.mspeed *= 0.9
 
-        if wall - self.work_t > 3:                   # taskbar / resolution can change
+        work_interval = 10.0 if self.v_low_end.get() else 3.0
+        if not self.dragging and not self.menu_open and wall - self.work_t > work_interval:
             self.work, self.work_t = self._read_work_area(), wall
             self.mons = read_monitors() or [self.work]
             self._topmost()
 
-        if HIDE_FOR_FULLSCREEN and wall - self.fs_check_t > 1.0:
+        fs_interval = 3.0 if self.v_low_end.get() else 1.0
+        if HIDE_FOR_FULLSCREEN and wall - self.fs_check_t > fs_interval:
             self.fs_check_t = wall
             fs = self.fullscreen_app_active()
             if fs and not self.hidden:
@@ -841,11 +977,11 @@ class Pet:
             self._geo = geo
 
     def _move_window(self, x, y):
-        """SetWindowPos is much cheaper (and steadier) than Tk's geometry()"""
+        """SetWindowPos with SWP_NOCOPYBITS is smoother and avoids DWM stalls on Windows 11."""
         if IS_WIN and self.hwnd:
             try:
-                # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
-                ctypes.windll.user32.SetWindowPos(self.hwnd, 0, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010)
+                # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS
+                ctypes.windll.user32.SetWindowPos(self.hwnd, 0, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010 | 0x0100)
                 return
             except Exception:
                 pass
@@ -856,6 +992,8 @@ class Pet:
 
     # ------------------------------------------------------------------ effects (hearts, z, !)
     def spawn_fx(self, kind, dx=0, life=1.4):
+        if self.v_low_end.get():
+            return                                        # skip particles in Low-End PC mode
         anim, idx = self.frame
         top = self.PAD + int(self.tops[anim][idx - 1] * self.Z * self.scale) - 4 * self.Z
         top = max(top, 16 * self.Z)
@@ -927,6 +1065,15 @@ class Pet:
             self.pending = self.b_play
 
     def on_right_click(self, e):
+        if self._menu_busy:
+            return
+        self._menu_busy = True
+        try:
+            self._open_menu(e)
+        finally:
+            self._menu_busy = False
+
+    def _open_menu(self, e):
         self._close_menu()
         self.menu_open = True
 
@@ -942,6 +1089,7 @@ class Pet:
         ACCENT_DARK = "#C94B2B"
 
         win = tk.Toplevel(self.root)
+        win.withdraw()                                    # build hidden so layout never stalls visibly
         self._menu_win = win
         win.overrideredirect(True)
         win.attributes("-topmost", True)
@@ -955,7 +1103,7 @@ class Pet:
         hdr.pack(fill="x")
         tk.Frame(hdr, bg=ACCENT, height=2).pack(fill="x", side="bottom")
         hdr_row = tk.Frame(hdr, bg=HEADER_BG)
-        hdr_row.pack(fill="x", padx=12, pady=8)
+        hdr_row.pack(fill="x", padx=12, pady=6)
         tk.Label(hdr_row, text=f"\U0001F431  {APP_NAME}", bg=HEADER_BG, fg="#FFFFFF",
                  font=("Segoe UI", 10, "bold")).pack(side="left")
         status_pill = tk.Label(hdr_row, text=self._status_text(), bg="#433550", fg="#FFE0D6",
@@ -1066,10 +1214,45 @@ class Pet:
             BG, HOVER, FG, ACCENT_DARK, right_text=time.strftime("%I:%M %p"),
         )
 
+        # ---- Memory Cleaner (MemReduct-style)
+        tk.Frame(inner, bg=DIV, height=1).pack(fill="x", padx=10, pady=(4, 3))
+        tk.Label(inner, text="MEMORY CLEANER", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x", padx=12, pady=(1, 2))
+        ram_pct, _, _ = get_memory_status()
+        ram_badge = f"{ram_pct}% used" if ram_pct else ""
+        self._make_menu_row(
+            inner, "\U0001F9F9", "Clear Memory Now",
+            lambda: self.trigger_memory_clean(manual=True),
+            BG, HOVER, FG, "#2E9E6B", right_text=ram_badge,
+        )
+        m_row = tk.Frame(inner, bg=BG)
+        m_row.pack(fill="x", padx=10, pady=(1, 3))
+        tk.Label(m_row, text="Auto:", bg=BG, fg=MUTED, font=("Segoe UI", 7, "bold")).pack(side="left", padx=(2, 4))
+        mem_pills = {}
+
+        def pick_mem_interval(mins):
+            self.v_mem_clean_min.set(mins)
+            self.next_mem_clean = time.time() + mins * 60 if mins > 0 else 0.0
+            self.save_settings()
+            for mp, b in mem_pills.items():
+                sel = (mp == mins)
+                b.configure(bg=ACCENT if sel else CARD_BG, fg="#FFFFFF" if sel else FG)
+
+        for mins in (15, 30, 60, 0):
+            txt = f"{mins}m" if mins in (15, 30) else ("1h" if mins == 60 else "Off")
+            sel = (mins == self.v_mem_clean_min.get())
+            pill = tk.Label(m_row, text=txt, bg=ACCENT if sel else CARD_BG,
+                            fg="#FFFFFF" if sel else FG, font=("Segoe UI", 7, "bold"),
+                            cursor="hand2", padx=6, pady=2)
+            pill.pack(side="left", expand=True, fill="x", padx=1)
+            mem_pills[mins] = pill
+            pill.bind("<ButtonRelease-1>", lambda _e, m=mins: pick_mem_interval(m))
+
         # ---- Preferences toggles
-        tk.Frame(inner, bg=DIV, height=1).pack(fill="x", padx=10, pady=(4, 4))
+        tk.Frame(inner, bg=DIV, height=1).pack(fill="x", padx=10, pady=(3, 3))
         tk.Label(inner, text="PREFERENCES", bg=BG, fg=MUTED,
-                 font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x", padx=12, pady=(2, 2))
+                 font=("Segoe UI", 7, "bold"), anchor="w").pack(fill="x", padx=12, pady=(1, 2))
+        self._make_toggle_row(inner, "Low-End PC Mode (Low CPU/RAM)", self.v_low_end, self.on_low_end_toggle, BG, HOVER, FG)
         self._make_toggle_row(inner, "Cat talks", self.v_talk, self.save_settings, BG, HOVER, FG)
         self._make_toggle_row(inner, "Break reminder (30 min)", self.v_break, self.on_break_toggle, BG, HOVER, FG)
         self._make_toggle_row(inner, "Follow my mouse", self.v_follow, self.on_follow_toggle, BG, HOVER, FG)
@@ -1078,7 +1261,7 @@ class Pet:
         self._make_toggle_row(inner, "Roam the whole screen", self.v_roam, self.save_settings, BG, HOVER, FG)
 
         # ---- System & Quit
-        tk.Frame(inner, bg=DIV, height=1).pack(fill="x", padx=10, pady=(4, 4))
+        tk.Frame(inner, bg=DIV, height=1).pack(fill="x", padx=10, pady=(3, 3))
         if IS_WIN:
             self._make_toggle_row(inner, "Start with Windows", self.v_startup,
                                   self.on_startup_toggle, BG, HOVER, FG)
@@ -1086,11 +1269,16 @@ class Pet:
                             BG, "#FDECEA", "#B03A2E", "#C0392B")
         tk.Frame(inner, bg=BG, height=4).pack(fill="x")
 
-        # ---- Position cleanly inside the nearest monitor work area
+        # ---- Position cleanly beside the cat (so cat never overlaps the menu)
         win.update_idletasks()
-        mw, mh = max(252, win.winfo_reqwidth()), win.winfo_reqheight()
+        mw, mh = max(260, win.winfo_reqwidth()), win.winfo_reqheight()
         m = self.mon_at(e.x_root, e.y_root)
-        px = int(clamp(e.x_root, m[0] + 8, max(m[0] + 8, m[2] - mw - 8)))
+        # Prefer right of click, fall back to left if near right screen edge
+        if e.x_root + mw + 28 <= m[2]:
+            px = e.x_root + 20
+        else:
+            px = e.x_root - mw - 20
+        px = int(clamp(px, m[0] + 8, max(m[0] + 8, m[2] - mw - 8)))
         py = int(clamp(e.y_root - mh + 12, m[1] + 8, max(m[1] + 8, m[3] - mh - 8)))
         win.geometry(f"{mw}x{mh}+{px}+{py}")
 
@@ -1103,10 +1291,11 @@ class Pet:
             except Exception:
                 pass
 
+        win.deiconify()
+        win.lift()
         self._menu_opened_at = time.time()
         self._menu_btn_down = True
         win.bind("<Escape>", lambda _e: self._close_menu())
-        win.lift()
 
     # ------------------------------------------------------------------ generator helpers
     def wait(self, ms):
@@ -1748,10 +1937,46 @@ class Pet:
             log_error()
             messagebox.showerror("Startup setting failed", str(exc), parent=self.root)
 
+    def on_low_end_toggle(self):
+        enabled = self.v_low_end.get()
+        set_low_priority(enabled)
+        if enabled:
+            self.perch = None
+            trim_own_memory()
+            self.say("Low-End Mode ON!", 2.5)
+        else:
+            self.say("Normal Mode ON!", 2.5)
+        self.save_settings()
+
+    def trigger_memory_clean(self, manual=False):
+        if self._mem_cleaning:
+            return
+        self._mem_cleaning = True
+        if manual:
+            self.say("Cleaning RAM...", 2.0)
+
+        def worker():
+            freed_mb, after_pct = clean_system_memory()
+            def done():
+                self._mem_cleaning = False
+                if manual or self.v_talk.get():
+                    if freed_mb >= 10:
+                        self.say(f"Cleared {int(round(freed_mb))} MB!\nRAM: {after_pct}%", 4.0)
+                    else:
+                        self.say(f"RAM clean!\n({after_pct}% used)", 3.5)
+            try:
+                self.root.after(0, done)
+            except tk.TclError:
+                self._mem_cleaning = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def save_settings(self):
         store_settings({"chase": bool(self.v_chase.get()), "roam": bool(self.v_roam.get()),
                         "follow": bool(self.v_follow.get()), "perch": bool(self.v_perch.get()),
                         "talk": bool(self.v_talk.get()), "break": bool(self.v_break.get()),
+                        "low_end": bool(self.v_low_end.get()),
+                        "mem_clean_min": int(self.v_mem_clean_min.get()),
                         "size": int(self.v_size.get())})
 
     # ------------------------------------------------------------------ extras
@@ -1778,6 +2003,12 @@ class Pet:
             for i in self.bubble:
                 self.canvas.delete(i)
             self.bubble = ()
+        if self.v_low_end.get() and now > self.next_mem_trim:
+            self.next_mem_trim = now + 60
+            trim_own_memory()
+        if self.v_mem_clean_min.get() > 0 and self.next_mem_clean and now > self.next_mem_clean:
+            self.next_mem_clean = now + self.v_mem_clean_min.get() * 60
+            self.trigger_memory_clean(manual=False)
         if self.focus_end and now > self.focus_end:
             self.focus_end = 0.0
             self.say("Time's up!", 15)
@@ -1902,8 +2133,8 @@ class Pet:
                 px, py = self.drag_pos
             tx, ty = px + self.drag_off[0], py + self.drag_off[1]
             ox = self.x
-            self.x += (tx - self.x) * min(1.0, 20 * self.dt)
-            self.y += (ty - self.y) * min(1.0, 20 * self.dt)
+            # Direct 1:1 follow so dragging never lags or feels stuck on Windows 10/11
+            self.x, self.y = tx, ty
             vxd = (self.x - ox) / max(self.dt, 0.001)
             if abs(self.x - ox) > 0.6 * self.Z:
                 self.face = 1 if self.x > ox else -1
@@ -1948,7 +2179,7 @@ class Pet:
         chase_w = 0
         if self.v_chase.get() and now - self.last_chase > CHASE_COOLDOWN:
             chase_w = 16 if near_active else (2.5 if now - self.mouse_moved_at < 10 else 0)
-        perch_w = 7 if (self.v_perch.get() and self.v_roam.get() and IS_WIN) else 0
+        perch_w = 7 if (self.v_perch.get() and self.v_roam.get() and IS_WIN and not self.v_low_end.get()) else 0
         opts = [("idle", self.b_idle, 20), ("wander", self.b_wander, 26), ("zoomies", self.b_zoomies, 4),
                 ("hop", self.b_hop, 6), ("stretch", self.b_stretch, 6), ("play", self.b_play, 8),
                 ("nap", self.b_nap, 2 + 45 * sleepy), ("chase", self.b_chase, chase_w),
